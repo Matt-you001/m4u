@@ -85,6 +85,20 @@ type LifeTemplateId =
   | "mountains";
 type CardAccessPlan = "free" | "basic" | "premium";
 
+function getCardCopyFingerprint(
+  headline: string,
+  body: string,
+  recipientName: string,
+  senderName: string
+) {
+  return JSON.stringify([
+    headline.replace(/\r\n/g, "\n"),
+    body.replace(/\r\n/g, "\n"),
+    recipientName.replace(/\r\n/g, "\n"),
+    senderName.replace(/\r\n/g, "\n"),
+  ]);
+}
+
 type CardTextStyle = {
   id: CardTextStyleId;
   label: string;
@@ -796,6 +810,11 @@ export default function GreetingCardScreen() {
   const { width } = useWindowDimensions();
   const { plan, credits, refreshUser, setAvailableCredits, clearSession } = useAuth();
   const cardRef = useRef<View>(null);
+  const exportLockRef = useRef(false);
+  const authorizedCopyRef = useRef<Record<CardTextMode, string>>({
+    short: "",
+    long: "",
+  });
 
   const [draft, setDraft] = useState<GreetingCardDraft | null>(null);
   const [accessPlan, setAccessPlan] = useState<CardAccessPlan | null>(null);
@@ -850,6 +869,9 @@ export default function GreetingCardScreen() {
 
       const cardAccessPlan: CardAccessPlan =
         latestPlan === "basic" || latestPlan === "premium" ? latestPlan : "free";
+      const initialRecipientName = storedDraft.recipientName || "";
+      const initialSenderName = storedDraft.senderName || "";
+      const initialLongHeadline = getDefaultHeadline(storedDraft.category);
 
       setAccessPlan(cardAccessPlan);
       setLocalAiTemplates(savedTemplates);
@@ -857,10 +879,19 @@ export default function GreetingCardScreen() {
       if (storedDraft.mode === "corporate" && storedDraft.message.trim()) {
         setTextMode("long");
       }
-      setLongHeadline(getDefaultHeadline(storedDraft.category));
+      setLongHeadline(initialLongHeadline);
       setLongBody(storedDraft.message || "");
-      setRecipientName(storedDraft.recipientName || "");
-      setSenderName(storedDraft.senderName || "");
+      setRecipientName(initialRecipientName);
+      setSenderName(initialSenderName);
+      authorizedCopyRef.current = {
+        short: getCardCopyFingerprint("", "", initialRecipientName, initialSenderName),
+        long: getCardCopyFingerprint(
+          initialLongHeadline,
+          storedDraft.message || "",
+          initialRecipientName,
+          initialSenderName
+        ),
+      };
       setCheckingAccess(false);
     };
 
@@ -904,6 +935,14 @@ export default function GreetingCardScreen() {
   const activeHeadline = textMode === "short" ? shortHeadline : longHeadline;
   const activeBody = textMode === "short" ? shortBody : longBody;
   const hasCardCopy = Boolean(activeHeadline.trim() && activeBody.trim());
+  const activeCopyFingerprint = getCardCopyFingerprint(
+    activeHeadline,
+    activeBody,
+    recipientName,
+    senderName
+  );
+  const exportRequiresCredit =
+    hasCardCopy && activeCopyFingerprint !== authorizedCopyRef.current[textMode];
   const isCorporateCard = draft?.mode === "corporate";
   const hasFreeAttribution = accessPlan === "free";
   const hasBasicWatermark = accessPlan === "basic";
@@ -955,8 +994,16 @@ export default function GreetingCardScreen() {
         language: draft.language || "English",
       });
 
-      setShortHeadline(String(response.data?.headline || "").trim());
-      setShortBody(String(response.data?.message || "").trim());
+      const nextHeadline = String(response.data?.headline || "").trim();
+      const nextBody = String(response.data?.message || "").trim();
+      setShortHeadline(nextHeadline);
+      setShortBody(nextBody);
+      authorizedCopyRef.current.short = getCardCopyFingerprint(
+        nextHeadline,
+        nextBody,
+        recipientName,
+        senderName
+      );
       const nextCredits = Number(response.data?.remainingCredits);
       setAvailableCredits(
         Number.isFinite(nextCredits) ? nextCredits : Math.max(0, credits - 1)
@@ -1111,12 +1158,15 @@ export default function GreetingCardScreen() {
   };
 
   const shareCard = async () => {
-    if (!hasCardCopy || !cardRef.current || exporting) {
+    if (!hasCardCopy || !cardRef.current) {
       setError("Add a headline and message before exporting your card.");
       return;
     }
 
+    if (exportLockRef.current || exporting) return;
+
     try {
+      exportLockRef.current = true;
       setExporting(true);
       setError("");
 
@@ -1134,14 +1184,42 @@ export default function GreetingCardScreen() {
         height: Math.round(exportWidth / selectedSize.aspectRatio),
       });
 
+      if (exportRequiresCredit) {
+        const response = await api.post("/card-export/charge");
+        const nextCredits = Number(response.data?.remainingCredits);
+        setAvailableCredits(
+          Number.isFinite(nextCredits) ? nextCredits : Math.max(0, credits - 1)
+        );
+        authorizedCopyRef.current[textMode] = activeCopyFingerprint;
+        await refreshUser();
+      }
+
       await Sharing.shareAsync(uri, {
         mimeType: "image/png",
         dialogTitle: "Share your Message4U greeting card",
         UTI: "public.png",
       });
-    } catch {
-      setError("The card could not be exported. Please try again.");
+    } catch (requestError: any) {
+      if (requestError?.response?.status === 401) {
+        await clearSession();
+        router.replace({
+          pathname: "/login",
+          params: { message: "Your session has expired. Please log in again." },
+        });
+        return;
+      }
+
+      if (requestError?.response?.status === 402) {
+        setError("You need at least 1 credit to export edited card wording.");
+        return;
+      }
+
+      setError(
+        requestError?.response?.data?.error ||
+          "The card could not be exported. Please try again."
+      );
     } finally {
+      exportLockRef.current = false;
       setExporting(false);
     }
   };
@@ -1235,6 +1313,7 @@ export default function GreetingCardScreen() {
             <TextInput
               value={activeHeadline}
               onChangeText={setActiveHeadline}
+              editable={!exporting}
               placeholder="Add a short headline"
               placeholderTextColor="#9CA3AF"
               maxLength={60}
@@ -1245,6 +1324,7 @@ export default function GreetingCardScreen() {
             <TextInput
               value={activeBody}
               onChangeText={setActiveBody}
+              editable={!exporting}
               placeholder={
                 textMode === "short"
                   ? "Generate or write compact card text"
@@ -1264,6 +1344,7 @@ export default function GreetingCardScreen() {
                 <TextInput
                   value={recipientName}
                   onChangeText={setRecipientName}
+                  editable={!exporting}
                   placeholder="Optional"
                   placeholderTextColor="#9CA3AF"
                   maxLength={40}
@@ -1277,6 +1358,7 @@ export default function GreetingCardScreen() {
                 <TextInput
                   value={senderName}
                   onChangeText={setSenderName}
+                  editable={!exporting}
                   placeholder="Optional"
                   placeholderTextColor="#9CA3AF"
                   maxLength={40}
@@ -1559,6 +1641,28 @@ export default function GreetingCardScreen() {
               </ScrollView>
             )}
 
+            <View style={styles.photoRow}>
+              <View style={styles.photoCopy}>
+                <Text style={styles.photoTitle}>Personal photo</Text>
+                <Text style={styles.photoDetail}>
+                  Use a photo as a card background.
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.photoButton}
+                onPress={customPhotoUri ? () => setCustomPhotoUri("") : chooseBackgroundPhoto}
+              >
+                <Ionicons
+                  name={customPhotoUri ? "close-outline" : "images-outline"}
+                  size={18}
+                  color="#4338CA"
+                />
+                <Text style={styles.photoButtonText}>
+                  {customPhotoUri ? "Remove" : "Choose"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
             <View style={styles.typographyHeading}>
               <Text style={styles.sectionTitle}>Text style</Text>
               <Text style={styles.typographyHint}>Tap to restyle the card</Text>
@@ -1738,28 +1842,6 @@ export default function GreetingCardScreen() {
               </View>
             )}
 
-            <View style={styles.photoRow}>
-              <View style={styles.photoCopy}>
-                <Text style={styles.photoTitle}>Personal photo</Text>
-                <Text style={styles.photoDetail}>
-                  Use a photo as a card background.
-                </Text>
-              </View>
-              <TouchableOpacity
-                style={styles.photoButton}
-                onPress={customPhotoUri ? () => setCustomPhotoUri("") : chooseBackgroundPhoto}
-              >
-                <Ionicons
-                  name={customPhotoUri ? "close-outline" : "images-outline"}
-                  size={18}
-                  color="#4338CA"
-                />
-                <Text style={styles.photoButtonText}>
-                  {customPhotoUri ? "Remove" : "Choose"}
-                </Text>
-              </TouchableOpacity>
-            </View>
-
             <Text style={[styles.sectionTitle, styles.sizeTitle]}>Card size</Text>
             <View style={styles.sizeRow}>
               {CARD_SIZES.map((size) => (
@@ -1816,7 +1898,11 @@ export default function GreetingCardScreen() {
               <Ionicons name="share-social-outline" size={21} color="#FFFFFF" />
             )}
             <Text style={styles.shareButtonText}>
-              {exporting ? "Preparing PNG..." : "Export and Share Card"}
+              {exporting
+                ? "Preparing PNG..."
+                : exportRequiresCredit
+                  ? "Export and Share Card - 1 credit"
+                  : "Export and Share Card"}
             </Text>
           </TouchableOpacity>
         </ScrollView>

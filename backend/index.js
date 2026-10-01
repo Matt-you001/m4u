@@ -1777,6 +1777,32 @@ Occasion guidance: ${getCategoryGuidance(category)}`,
   }
 );
 
+app.post("/card-export/charge", authenticateUser, async (req, res) => {
+  try {
+    const reservation = await reserveCredits(req.user.id, 1);
+
+    if (reservation.status === "missing") {
+      return res.status(401).json({ error: "User not found" });
+    }
+
+    if (reservation.status === "insufficient") {
+      return res.status(402).json({
+        error: "You need at least 1 credit to export edited card wording.",
+      });
+    }
+
+    res.json({
+      charged: 1,
+      remainingCredits: reservation.remainingCredits,
+    });
+  } catch (error) {
+    console.error("Card export credit charge failed:", error);
+    res.status(500).json({
+      error: "Unable to authorize this card export right now.",
+    });
+  }
+});
+
 app.post(
   "/generate-card-template",
   authenticateUser,
