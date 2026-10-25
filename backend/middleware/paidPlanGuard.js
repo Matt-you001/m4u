@@ -1,8 +1,17 @@
 import { pool } from "../db.js";
 import { expireSubscriptionIfDue } from "../lib/planCredits.js";
+import { refreshSubscriptionFromRevenueCatServer } from "../lib/subscriptionSync.js";
 
 export const paidPlanGuard = async (req, res, next) => {
   try {
+    try {
+      await refreshSubscriptionFromRevenueCatServer(req.user.id, {
+        onlyIfPaid: true,
+      });
+    } catch (error) {
+      console.error("RevenueCat paid-access verification failed:", error);
+    }
+
     await expireSubscriptionIfDue(req.user.id);
 
     const { rows } = await pool.query(

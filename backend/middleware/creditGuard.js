@@ -1,9 +1,18 @@
 import { pool } from "../db.js";
 import { refreshCreditsIfDue } from "../lib/planCredits.js";
+import { refreshSubscriptionFromRevenueCatServer } from "../lib/subscriptionSync.js";
 
 export const creditGuard = async (req, res, next) => {
   try {
     const userId = req.user.id;
+
+    try {
+      await refreshSubscriptionFromRevenueCatServer(userId, {
+        onlyIfPaid: true,
+      });
+    } catch (error) {
+      console.error("RevenueCat credit verification failed:", error);
+    }
 
     await refreshCreditsIfDue(userId);
 

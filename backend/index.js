@@ -11,10 +11,12 @@ import {
 } from "./lib/mailer.js";
 import { refundReservedCredits, reserveCredits } from "./lib/credits.js";
 import { getOpenAI } from "./lib/openai.js";
+import { isRevenueCatServerVerificationConfigured } from "./lib/revenueCat.js";
 import {
   PLAN_CREDITS,
   refreshAllDueCredits,
 } from "./lib/planCredits.js";
+import { refreshStalePaidSubscriptionsFromRevenueCat } from "./lib/subscriptionSync.js";
 import { authenticateUser } from "./middleware/auth.js";
 import { creditGuard } from "./middleware/creditGuard.js";
 import userRoutes from "./routes/user.js";
@@ -33,6 +35,8 @@ app.get("/health", (req, res) => {
     databaseReady: startupState.databaseReady,
     maintenanceReady: startupState.maintenanceReady,
     emailConfigured: Boolean(process.env.RESEND_API_KEY),
+    revenueCatServerVerificationConfigured:
+      isRevenueCatServerVerificationConfigured(),
     startupError: startupState.lastError,
     ts: Date.now(),
   });
@@ -1237,24 +1241,44 @@ function getModelConfigForPlan(plan) {
   switch ((plan || "free").toLowerCase()) {
     case "premium":
       return {
-        primaryModel: process.env.OPENAI_PREMIUM_MODEL || "gpt-4.1",
-        fallbackModel: process.env.OPENAI_PREMIUM_FALLBACK_MODEL || "gpt-4.1-mini",
+        primaryModel: process.env.OPENAI_PREMIUM_MODEL || "gpt-5.6-terra",
+        fallbackModel: process.env.OPENAI_PREMIUM_FALLBACK_MODEL || "gpt-5.6-luna",
+        reasoningEffort: "none",
         temperature: 1.0,
       };
     case "basic":
       return {
-        primaryModel: process.env.OPENAI_BASIC_MODEL || "gpt-4.1-mini",
-        fallbackModel: process.env.OPENAI_BASIC_FALLBACK_MODEL || "gpt-4o-mini",
+        primaryModel: process.env.OPENAI_BASIC_MODEL || "gpt-5.6-luna",
+        fallbackModel: process.env.OPENAI_BASIC_FALLBACK_MODEL || "gpt-5.6-terra",
+        reasoningEffort: "none",
         temperature: 0.9,
       };
     case "free":
     default:
       return {
-        primaryModel: process.env.OPENAI_FREE_MODEL || "gpt-4o-mini",
-        fallbackModel: process.env.OPENAI_FREE_FALLBACK_MODEL || "gpt-4o-mini",
+        primaryModel: process.env.OPENAI_FREE_MODEL || "gpt-5.6-luna",
+        fallbackModel: process.env.OPENAI_FREE_FALLBACK_MODEL || "gpt-5.6-terra",
+        reasoningEffort: "none",
         temperature: 0.7,
       };
   }
+}
+
+function buildChatCompletionRequest(model, modelConfig, options) {
+  const normalizedModel = String(model || "").trim();
+  const request = {
+    ...options,
+    model: normalizedModel,
+  };
+
+  // Modern reasoning models only support their default sampling temperature.
+  delete request.temperature;
+
+  if (/^gpt-5\.6(?:-|$)/i.test(normalizedModel)) {
+    request.reasoning_effort = modelConfig.reasoningEffort || "none";
+  }
+
+  return request;
 }
 
 function isModelUnavailableError(error) {
@@ -1274,10 +1298,9 @@ function isModelUnavailableError(error) {
 
 async function createChatCompletionWithFallback(openai, modelConfig, options) {
   try {
-    return await openai.chat.completions.create({
-      ...options,
-      model: modelConfig.primaryModel,
-    });
+    return await openai.chat.completions.create(
+      buildChatCompletionRequest(modelConfig.primaryModel, modelConfig, options)
+    );
   } catch (error) {
     if (
       modelConfig.fallbackModel &&
@@ -1288,10 +1311,9 @@ async function createChatCompletionWithFallback(openai, modelConfig, options) {
         `Primary model "${modelConfig.primaryModel}" unavailable, retrying with "${modelConfig.fallbackModel}".`
       );
 
-      return openai.chat.completions.create({
-        ...options,
-        model: modelConfig.fallbackModel,
-      });
+      return openai.chat.completions.create(
+        buildChatCompletionRequest(modelConfig.fallbackModel, modelConfig, options)
+      );
     }
 
     throw error;
@@ -1991,9 +2013,17 @@ async function startServer() {
   }
 
   try {
+    const subscriptionRefresh =
+      await refreshStalePaidSubscriptionsFromRevenueCat();
     const initiallyRefreshed = await refreshAllDueCredits();
     startupState.maintenanceReady = true;
     startupState.lastError = null;
+
+    if (subscriptionRefresh.checked > 0 || subscriptionRefresh.failed > 0) {
+      console.log(
+        `RevenueCat maintenance checked ${subscriptionRefresh.checked} paid users; ${subscriptionRefresh.failed} failed`
+      );
+    }
 
     if (initiallyRefreshed > 0) {
       console.log(`Monthly credits refreshed for ${initiallyRefreshed} users on startup`);
@@ -2008,9 +2038,16 @@ async function startServer() {
 
   const creditRefreshTimer = setInterval(async () => {
     try {
+      const subscriptionRefresh =
+        await refreshStalePaidSubscriptionsFromRevenueCat();
       const refreshedUsers = await refreshAllDueCredits();
       startupState.maintenanceReady = true;
       startupState.lastError = null;
+      if (subscriptionRefresh.checked > 0 || subscriptionRefresh.failed > 0) {
+        console.log(
+          `RevenueCat maintenance checked ${subscriptionRefresh.checked} paid users; ${subscriptionRefresh.failed} failed`
+        );
+      }
       if (refreshedUsers > 0) {
         console.log(`Monthly credits refreshed for ${refreshedUsers} users`);
       }

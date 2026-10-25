@@ -55,6 +55,22 @@ Create the RevenueCat V2 secret key with the
 `customer_information:customers:read` permission. Never place this secret key
 in `app.json` or any client-side file.
 
+## OpenAI backend models
+
+Set these environment variables on the backend service. Premium uses the
+stronger balanced model, while Basic and Free use the lower-cost model.
+
+```text
+OPENAI_PREMIUM_MODEL=gpt-5.6-terra
+OPENAI_PREMIUM_FALLBACK_MODEL=gpt-5.6-luna
+OPENAI_BASIC_MODEL=gpt-5.6-luna
+OPENAI_BASIC_FALLBACK_MODEL=gpt-5.6-terra
+OPENAI_FREE_MODEL=gpt-5.6-luna
+OPENAI_FREE_FALLBACK_MODEL=gpt-5.6-terra
+```
+
+`OPENAI_IMAGE_MODEL` remains separate and defaults to `gpt-image-2`.
+
 ## Join the community
 
 Join our community of developers creating universal apps.
