@@ -1,4 +1,5 @@
 import { pool } from "../db.js";
+import { SUBSCRIPTION_VERIFICATION_PENDING } from "../lib/credits.js";
 import { expireSubscriptionIfDue } from "../lib/planCredits.js";
 import { refreshSubscriptionFromRevenueCatServer } from "../lib/subscriptionSync.js";
 
@@ -15,7 +16,7 @@ export const paidPlanGuard = async (req, res, next) => {
     await expireSubscriptionIfDue(req.user.id);
 
     const { rows } = await pool.query(
-      `SELECT plan FROM users WHERE id = $1`,
+      `SELECT plan, subscription_expires_at FROM users WHERE id = $1`,
       [req.user.id]
     );
 
@@ -30,6 +31,10 @@ export const paidPlanGuard = async (req, res, next) => {
         error: "Greeting cards are available to paid subscribers only.",
         upgradeRequired: true,
       });
+    }
+
+    if (!(rows[0].subscription_expires_at?.getTime() > Date.now())) {
+      return res.status(503).json({ error: SUBSCRIPTION_VERIFICATION_PENDING });
     }
 
     req.currentPlan = plan;

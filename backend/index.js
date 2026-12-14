@@ -9,14 +9,21 @@ import {
   sendPasswordResetCodeEmail,
   sendVerificationCodeEmail,
 } from "./lib/mailer.js";
-import { refundReservedCredits, reserveCredits } from "./lib/credits.js";
+import {
+  refundReservedCredits,
+  reserveCredits,
+  SUBSCRIPTION_VERIFICATION_PENDING,
+} from "./lib/credits.js";
 import { getOpenAI } from "./lib/openai.js";
 import { isRevenueCatServerVerificationConfigured } from "./lib/revenueCat.js";
 import {
   PLAN_CREDITS,
   refreshAllDueCredits,
 } from "./lib/planCredits.js";
-import { refreshStalePaidSubscriptionsFromRevenueCat } from "./lib/subscriptionSync.js";
+import {
+  refreshStalePaidSubscriptionsFromRevenueCat,
+  refreshSubscriptionFromRevenueCatServer,
+} from "./lib/subscriptionSync.js";
 import { authenticateUser } from "./middleware/auth.js";
 import { creditGuard } from "./middleware/creditGuard.js";
 import userRoutes from "./routes/user.js";
@@ -26,6 +33,7 @@ const app = express();
 const startupState = {
   databaseReady: false,
   maintenanceReady: false,
+  revenueCatMaintenance: null,
   lastError: null,
 };
 
@@ -37,6 +45,7 @@ app.get("/health", (req, res) => {
     emailConfigured: Boolean(process.env.RESEND_API_KEY),
     revenueCatServerVerificationConfigured:
       isRevenueCatServerVerificationConfigured(),
+    revenueCatMaintenance: startupState.revenueCatMaintenance,
     startupError: startupState.lastError,
     ts: Date.now(),
   });
@@ -174,6 +183,8 @@ function extractCandidateUserIdsFromRevenueCatEvent(event) {
     event?.app_user_id,
     event?.original_app_user_id,
     ...(Array.isArray(event?.aliases) ? event.aliases : []),
+    ...(Array.isArray(event?.transferred_from) ? event.transferred_from : []),
+    ...(Array.isArray(event?.transferred_to) ? event.transferred_to : []),
   ];
 
   return [...new Set(
@@ -252,17 +263,17 @@ async function updateUserPlanFromRevenueCat(
     `
     UPDATE users
     SET
-      plan = $1,
+      plan = $1::varchar,
       credits = CASE
-        WHEN plan = $1 AND NOT $4 THEN credits
+        WHEN plan = $1::varchar AND NOT $4 THEN credits
         ELSE $2
       END,
       extra_credits = CASE
-        WHEN plan = $1 THEN extra_credits
+        WHEN plan = $1::varchar THEN extra_credits
         ELSE 0
       END,
       last_credit_reset = CASE
-        WHEN plan = $1 AND NOT $4 THEN last_credit_reset
+        WHEN plan = $1::varchar AND NOT $4 THEN last_credit_reset
         ELSE NOW()
       END,
       subscription_expires_at = $5,
@@ -342,8 +353,22 @@ async function handleRevenueCatWebhookEvent(event) {
       nextPlan = getPlanFromRevenueCatEntitlements(entitlementIds, productId);
       break;
     case "TRANSFER":
+    case "SUBSCRIPTION_PAUSED":
+      break;
     default:
       return;
+  }
+
+  if (isRevenueCatServerVerificationConfigured()) {
+    for (const userId of candidateUserIds) {
+      const plan = await refreshSubscriptionFromRevenueCatServer(userId, { force: true });
+      if (eventType !== "TRANSFER" && plan !== null) return;
+    }
+    return;
+  }
+
+  if (!nextPlan || (nextPlan !== "free" && !(expirationAtMs > Date.now()))) {
+    return;
   }
 
   // License-test renewals are accelerated to minutes. The monthly credit
@@ -379,7 +404,11 @@ app.post("/integrations/revenuecat/webhook", async (req, res) => {
     const { authHeader } = getRevenueCatWebhookConfig();
     const requestAuthHeader = req.headers.authorization || "";
 
-    if (authHeader && requestAuthHeader !== authHeader) {
+    if (!authHeader) {
+      return res.status(503).json({ error: "Webhook authorization is not configured" });
+    }
+
+    if (requestAuthHeader !== authHeader) {
       return res.status(401).json({ error: "Unauthorized webhook" });
     }
 
@@ -551,7 +580,7 @@ app.post("/auth/signup", async (req, res) => {
         email_verification_attempts,
         email_verification_last_sent_at
       )
-      VALUES ($1, $2, $3, $4, $5, 'free', 10, 0, $6, false, $7, $8, 0, NOW())
+      VALUES ($1, $2, $3, $4, $5, 'free', $9, 0, $6, false, $7, $8, 0, NOW())
       RETURNING id
       `,
       [
@@ -563,6 +592,7 @@ app.post("/auth/signup", async (req, res) => {
         referredByUserId,
         verificationCodeHash,
         verificationExpires,
+        PLAN_LIMITS.free,
       ]
     );
 
@@ -1160,7 +1190,7 @@ app.post("/auth/google", async (req, res) => {
           email_verified,
           referred_by_user_id
         )
-        VALUES ($1, $2, $3, $4, 'free', 10, 0, true, $5)
+        VALUES ($1, $2, $3, $4, 'free', $6, 0, true, $5)
         RETURNING id, email, first_name, last_name, plan, credits, extra_credits, email_verified
         `,
         [
@@ -1169,6 +1199,7 @@ app.post("/auth/google", async (req, res) => {
           normalizedEmail,
           unusablePasswordHash,
           referredByUserId,
+          PLAN_LIMITS.free,
         ]
       );
 
@@ -1807,6 +1838,10 @@ app.post("/card-export/charge", authenticateUser, async (req, res) => {
       return res.status(401).json({ error: "User not found" });
     }
 
+    if (reservation.status === "verification_pending") {
+      return res.status(503).json({ error: SUBSCRIPTION_VERIFICATION_PENDING });
+    }
+
     if (reservation.status === "insufficient") {
       return res.status(402).json({
         error: "You need at least 1 credit to export edited card wording.",
@@ -1848,6 +1883,10 @@ app.post(
 
       if (reservation.status === "missing") {
         return res.status(401).json({ error: "User not found" });
+      }
+
+      if (reservation.status === "verification_pending") {
+        return res.status(503).json({ error: SUBSCRIPTION_VERIFICATION_PENDING });
       }
 
       if (reservation.status === "insufficient") {
@@ -2015,6 +2054,7 @@ async function startServer() {
   try {
     const subscriptionRefresh =
       await refreshStalePaidSubscriptionsFromRevenueCat();
+    startupState.revenueCatMaintenance = { ...subscriptionRefresh, completedAt: new Date().toISOString() };
     const initiallyRefreshed = await refreshAllDueCredits();
     startupState.maintenanceReady = true;
     startupState.lastError = null;
@@ -2040,6 +2080,7 @@ async function startServer() {
     try {
       const subscriptionRefresh =
         await refreshStalePaidSubscriptionsFromRevenueCat();
+      startupState.revenueCatMaintenance = { ...subscriptionRefresh, completedAt: new Date().toISOString() };
       const refreshedUsers = await refreshAllDueCredits();
       startupState.maintenanceReady = true;
       startupState.lastError = null;

@@ -6,265 +6,113 @@ import {
 } from "./revenueCat.js";
 
 const VERIFICATION_TTL_MS = 5 * 60 * 1000;
+const MAINTENANCE_BATCH_SIZE = 100;
+let lastMaintenanceUserId = 0;
 
-function getPlanFromRevenueCatSnapshot(entitlementIds = [], productIds = []) {
-  const basicEntitlementId = String(
-    process.env.REVENUECAT_BASIC_ENTITLEMENT_ID || "entl48c716552a"
-  ).trim().toLowerCase();
-  const premiumEntitlementId = String(
-    process.env.REVENUECAT_PREMIUM_ENTITLEMENT_ID || "entl459591f140"
-  ).trim().toLowerCase();
-  const normalizedEntitlements = entitlementIds
-    .map((item) => String(item || "").trim().toLowerCase())
-    .filter(Boolean);
-  const normalizedProducts = productIds
-    .map((item) => String(item || "").trim().toLowerCase())
-    .filter(Boolean);
+export function getVerifiedSubscription(entitlements, now = Date.now()) {
+  const premiumId = process.env.REVENUECAT_PREMIUM_ENTITLEMENT_ID || "entl459591f140";
+  const basicId = process.env.REVENUECAT_BASIC_ENTITLEMENT_ID || "entl48c716552a";
+  const plansById = new Map([
+    [basicId.trim().toLowerCase(), "basic"],
+    [premiumId.trim().toLowerCase(), "premium"],
+  ]);
+  const active = entitlements.filter(({ expiresAt }) => expiresAt === null || expiresAt > now);
+  const recognized = active
+    .map(({ identifier, expiresAt }) => ({
+      plan: plansById.get(identifier.toLowerCase()),
+      expiresAt,
+    }))
+    .filter(({ plan }) => plan);
 
-  if (
-    normalizedProducts.some((item) => item.includes("premium")) ||
-    normalizedEntitlements.some(
-      (item) =>
-        item === "premium" ||
-        item === "m4u premium" ||
-        item === premiumEntitlementId
-    )
-  ) {
-    return "premium";
+  if (active.length && !recognized.length) {
+    throw new Error("RevenueCat returned active entitlements without a configured plan mapping");
   }
 
-  if (
-    normalizedProducts.some((item) => item.includes("basic")) ||
-    normalizedEntitlements.some(
-      (item) =>
-        item === "basic" ||
-        item === "m4u basic" ||
-        item === basicEntitlementId
-    )
-  ) {
-    return "basic";
+  const plan = recognized.some((entry) => entry.plan === "premium")
+    ? "premium"
+    : recognized.length ? "basic" : "free";
+  if (plan === "free") return { plan, expiresAt: null };
+
+  const expirations = recognized
+    .filter((entry) => entry.plan === plan && entry.expiresAt !== null)
+    .map((entry) => entry.expiresAt);
+  if (!expirations.length) {
+    throw new Error("RevenueCat returned a paid entitlement without a subscription expiry");
   }
-
-  return "free";
-}
-
-export function normalizeRevenueCatEntitlements(entitlements = []) {
-  const now = Date.now();
-
-  return entitlements
-    .map((entitlement) => {
-      const expirationMs = entitlement?.expirationDate
-        ? Date.parse(entitlement.expirationDate)
-        : null;
-
-      return {
-        identifier: String(entitlement?.identifier || "").trim(),
-        productIdentifier: String(
-          entitlement?.productIdentifier || ""
-        ).trim(),
-        isActive: entitlement?.isActive === true,
-        isSandbox: entitlement?.isSandbox === true,
-        expirationMs:
-          Number.isFinite(expirationMs) && expirationMs > 0
-            ? expirationMs
-            : null,
-      };
-    })
-    .filter(
-      (entitlement) =>
-        entitlement.identifier &&
-        entitlement.isActive &&
-        (entitlement.expirationMs === null || entitlement.expirationMs > now)
-    );
-}
-
-function getSubscriptionMetadata(entitlements = []) {
-  const expirationTimes = entitlements
-    .map((entitlement) => entitlement.expirationMs)
-    .filter((value) => Number.isFinite(value));
-  const latestExpirationMs = expirationTimes.length
-    ? Math.max(...expirationTimes)
-    : null;
-
-  return {
-    expiresAt: latestExpirationMs
-      ? new Date(latestExpirationMs).toISOString()
-      : null,
-    environment: entitlements.some((entitlement) => entitlement.isSandbox)
-      ? "SANDBOX"
-      : entitlements.length
-        ? "PRODUCTION"
-        : null,
-    productId:
-      entitlements.find((entitlement) =>
-        entitlement.productIdentifier.toLowerCase().includes("premium")
-      )?.productIdentifier ||
-      entitlements[0]?.productIdentifier ||
-      null,
-  };
-}
-
-export async function persistSubscriptionSnapshot(
-  userId,
-  {
-    activeEntitlements = [],
-    entitlementIds = [],
-    productIds = [],
-    hasDetailedEntitlements = false,
-    serverVerified = false,
-  } = {}
-) {
-  const effectiveEntitlementIds = hasDetailedEntitlements
-    ? activeEntitlements.map((entitlement) => entitlement.identifier)
-    : entitlementIds;
-  const effectiveProductIds = hasDetailedEntitlements
-    ? activeEntitlements.map((entitlement) => entitlement.productIdentifier)
-    : productIds;
-  const syncedPlan = getPlanFromRevenueCatSnapshot(
-    effectiveEntitlementIds,
-    effectiveProductIds
-  );
-  const subscriptionMetadata = hasDetailedEntitlements
-    ? getSubscriptionMetadata(activeEntitlements)
-    : { expiresAt: null, environment: null, productId: null };
-
-  await pool.query(
-    `
-    UPDATE users
-    SET
-      plan = $1,
-      credits = CASE
-        WHEN plan = $1 THEN credits
-        ELSE $2
-      END,
-      extra_credits = CASE
-        WHEN plan = $1 THEN extra_credits
-        ELSE 0
-      END,
-      last_credit_reset = CASE
-        WHEN plan = $1 THEN last_credit_reset
-        ELSE NOW()
-      END,
-      subscription_expires_at = CASE
-        WHEN $7 THEN $3
-        ELSE subscription_expires_at
-      END,
-      subscription_environment = CASE
-        WHEN $7 THEN $4
-        ELSE subscription_environment
-      END,
-      subscription_product_id = CASE
-        WHEN $7 THEN $5
-        ELSE subscription_product_id
-      END,
-      subscription_last_synced_at = NOW(),
-      subscription_server_verified_at = CASE
-        WHEN $8 THEN NOW()
-        ELSE subscription_server_verified_at
-      END
-    WHERE id = $6
-    `,
-    [
-      syncedPlan,
-      PLAN_CREDITS[syncedPlan],
-      subscriptionMetadata.expiresAt,
-      subscriptionMetadata.environment,
-      subscriptionMetadata.productId,
-      userId,
-      hasDetailedEntitlements,
-      serverVerified,
-    ]
-  );
-
-  return syncedPlan;
+  return { plan, expiresAt: new Date(Math.max(...expirations)).toISOString() };
 }
 
 export async function refreshSubscriptionFromRevenueCatServer(
   userId,
   { force = false, onlyIfPaid = false } = {}
 ) {
-  if (!isRevenueCatServerVerificationConfigured()) {
-    return null;
-  }
+  if (!isRevenueCatServerVerificationConfigured()) return null;
 
-  const verificationStatus = await pool.query(
-    `
-    SELECT plan, subscription_server_verified_at
-    FROM users
-    WHERE id = $1
-    `,
+  const { rows } = await pool.query(
+    `SELECT plan, subscription_expires_at, subscription_server_verified_at,
+            subscription_last_synced_at::text AS last_synced
+     FROM users WHERE id = $1`,
     [userId]
   );
-  const user = verificationStatus.rows[0];
-
-  if (!user) {
+  const user = rows[0];
+  if (!user || (onlyIfPaid && user.plan === "free" && !user.subscription_expires_at)) {
     return null;
   }
 
-  if (onlyIfPaid && !["basic", "premium"].includes(user.plan)) {
+  const now = Date.now();
+  const expiry = user.subscription_expires_at?.getTime();
+  const verifiedAt = user.subscription_server_verified_at?.getTime();
+  const needsExpiryCheck = user.plan !== "free" && !(expiry > now);
+  if (!force && !needsExpiryCheck && now - verifiedAt < VERIFICATION_TTL_MS) {
     return null;
   }
 
-  const lastVerifiedAt = user.subscription_server_verified_at;
-  if (
-    !force &&
-    lastVerifiedAt &&
-    Date.now() - new Date(lastVerifiedAt).getTime() < VERIFICATION_TTL_MS
-  ) {
-    return null;
-  }
-
-  const serverEntitlements = await getRevenueCatActiveEntitlements(userId);
-  const activeEntitlements = normalizeRevenueCatEntitlements(
-    serverEntitlements || []
+  const entitlements = await getRevenueCatActiveEntitlements(userId);
+  const { plan, expiresAt } = getVerifiedSubscription(entitlements);
+  const applied = await pool.query(
+    `UPDATE users SET
+       credits = CASE WHEN plan = $1::varchar THEN credits ELSE $2 END,
+       extra_credits = CASE WHEN plan = $1::varchar THEN extra_credits ELSE 0 END,
+       last_credit_reset = CASE WHEN plan = $1::varchar THEN last_credit_reset ELSE NOW() END,
+       plan = $1::varchar,
+       subscription_expires_at = $3,
+       subscription_environment = CASE WHEN plan = $1::varchar THEN subscription_environment END,
+       subscription_product_id = CASE WHEN plan = $1::varchar THEN subscription_product_id END,
+       subscription_last_synced_at = NOW(),
+       subscription_server_verified_at = NOW()
+     WHERE id = $4 AND subscription_last_synced_at IS NOT DISTINCT FROM $5::timestamptz`,
+    [plan, PLAN_CREDITS[plan], expiresAt, userId, user.last_synced]
   );
-
-  return persistSubscriptionSnapshot(userId, {
-    activeEntitlements,
-    hasDetailedEntitlements: true,
-    serverVerified: true,
-  });
+  return applied.rowCount > 0 ? plan : null;
 }
 
-export async function refreshStalePaidSubscriptionsFromRevenueCat(
-  { limit = 100 } = {}
-) {
+export async function refreshStalePaidSubscriptionsFromRevenueCat() {
   if (!isRevenueCatServerVerificationConfigured()) {
-    return { checked: 0, failed: 0, skipped: true };
+    return { checked: 0, failed: 0 };
   }
 
-  const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 400));
   const { rows } = await pool.query(
-    `
-    SELECT id
-    FROM users
-    WHERE plan IN ('basic', 'premium')
-      AND (
-        subscription_expires_at IS NULL
-        OR subscription_server_verified_at IS NULL
-        OR subscription_server_verified_at <= NOW() - INTERVAL '6 hours'
-      )
-    ORDER BY subscription_server_verified_at ASC NULLS FIRST
-    LIMIT $1
-    `,
-    [safeLimit]
+    `SELECT id FROM users
+     WHERE id > $1 AND plan IN ('basic', 'premium')
+       AND (subscription_expires_at <= NOW()
+         OR subscription_server_verified_at IS NULL
+         OR subscription_server_verified_at <= NOW() - INTERVAL '6 hours')
+     ORDER BY id
+     LIMIT $2`,
+    [lastMaintenanceUserId, MAINTENANCE_BATCH_SIZE]
   );
+  lastMaintenanceUserId = rows.length === MAINTENANCE_BATCH_SIZE ? rows.at(-1).id : 0;
 
   let checked = 0;
   let failed = 0;
-
-  for (const row of rows) {
+  for (const { id } of rows) {
     try {
-      await refreshSubscriptionFromRevenueCatServer(row.id, { force: true });
+      await refreshSubscriptionFromRevenueCatServer(id, { force: true });
       checked += 1;
     } catch (error) {
       failed += 1;
-      console.error(
-        `RevenueCat scheduled verification failed for user ${row.id}:`,
-        error
-      );
+      console.error(`RevenueCat scheduled verification failed for user ${id}:`, error.message);
     }
   }
-
-  return { checked, failed, skipped: false };
+  return { checked, failed };
 }

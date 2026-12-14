@@ -1,7 +1,8 @@
 import { pool } from "../db.js";
+import { isRevenueCatServerVerificationConfigured } from "./revenueCat.js";
 
 export const PLAN_CREDITS = Object.freeze({
-  free: 10,
+  free: 5,
   basic: 40,
   premium: 80,
 });
@@ -11,6 +12,8 @@ export function getPlanCredits(plan) {
 }
 
 export async function expireSubscriptionIfDue(userId, database = pool) {
+  // RevenueCat may already have a renewal that hasn't reached the local row.
+  if (isRevenueCatServerVerificationConfigured()) return null;
   const { rows } = await database.query(
     `
     UPDATE users
@@ -33,6 +36,7 @@ export async function expireSubscriptionIfDue(userId, database = pool) {
 }
 
 export async function expireAllSubscriptionsIfDue(database = pool) {
+  if (isRevenueCatServerVerificationConfigured()) return 0;
   const { rows } = await database.query(
     `
     UPDATE users
@@ -68,6 +72,7 @@ export async function refreshCreditsIfDue(userId, database = pool) {
       last_credit_reset = NOW()
     WHERE id = $4
       AND last_credit_reset <= NOW() - INTERVAL '1 month'
+      AND (plan = 'free' OR subscription_expires_at > NOW())
     RETURNING plan, credits, extra_credits, last_credit_reset
     `,
     [PLAN_CREDITS.free, PLAN_CREDITS.basic, PLAN_CREDITS.premium, userId]
@@ -95,6 +100,7 @@ export async function refreshAllDueCredits(database = pool) {
       END,
       last_credit_reset = NOW()
     WHERE last_credit_reset <= NOW() - INTERVAL '1 month'
+      AND (plan = 'free' OR subscription_expires_at > NOW())
     RETURNING id
     `,
     [PLAN_CREDITS.free, PLAN_CREDITS.basic, PLAN_CREDITS.premium]

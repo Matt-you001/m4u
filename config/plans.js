@@ -3,7 +3,7 @@
 export const PLANS = {
   free: {
     name: 'Free',
-    monthlyCredits: 10,
+    monthlyCredits: 5,
     allowExtraCredits: false,
     historyAccess: false,
     removeAds: false,

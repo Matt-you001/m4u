@@ -11,6 +11,7 @@ export const pool = new Pool({
 export async function ensureAuthSchema() {
   await pool.query(`
     ALTER TABLE users
+      ALTER COLUMN credits SET DEFAULT 5,
       ADD COLUMN IF NOT EXISTS first_name text,
       ADD COLUMN IF NOT EXISTS last_name text,
       ADD COLUMN IF NOT EXISTS phone_number text,

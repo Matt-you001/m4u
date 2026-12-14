@@ -1,21 +1,11 @@
 import bcrypt from "bcrypt";
 import express from "express";
 import { pool } from "../db.js";
-import { PLAN_CREDITS, refreshCreditsIfDue } from "../lib/planCredits.js";
-import {
-  getRevenueCatActiveEntitlements,
-  isRevenueCatServerVerificationConfigured,
-} from "../lib/revenueCat.js";
-import {
-  normalizeRevenueCatEntitlements,
-  persistSubscriptionSnapshot,
-  refreshSubscriptionFromRevenueCatServer,
-} from "../lib/subscriptionSync.js";
+import { getPlanCredits, refreshCreditsIfDue } from "../lib/planCredits.js";
+import { refreshSubscriptionFromRevenueCatServer } from "../lib/subscriptionSync.js";
 import { authenticateUser } from "../middleware/auth.js";
 
 const router = express.Router();
-
-const PLAN_LIMITS = PLAN_CREDITS;
 
 router.post("/upgrade", authenticateUser, async (req, res) => {
   return res.status(403).json({
@@ -71,7 +61,7 @@ router.get("/me", authenticateUser, async (req, res) => {
     }
 
     const user = rows[0];
-    const baseCredits = PLAN_LIMITS[user.plan] || 10;
+    const baseCredits = getPlanCredits(user.plan);
     const usedCredits = Math.max(baseCredits - user.credits, 0);
 
     res.json({
@@ -137,7 +127,7 @@ router.patch("/profile", authenticateUser, async (req, res) => {
     );
 
     const user = rows[0];
-    const baseCredits = PLAN_LIMITS[user.plan] || 10;
+    const baseCredits = getPlanCredits(user.plan);
     const usedCredits = Math.max(baseCredits - user.credits, 0);
 
     res.json({
@@ -232,39 +222,12 @@ router.post("/change-password", authenticateUser, async (req, res) => {
 router.post("/sync-subscription", authenticateUser, async (req, res) => {
   try {
     const userId = req.user.id;
-    const hasClientEntitlements = Array.isArray(req.body?.entitlements);
-    const clientEntitlements = hasClientEntitlements
-      ? normalizeRevenueCatEntitlements(req.body.entitlements)
-      : [];
-    let serverEntitlements = null;
-
-    if (isRevenueCatServerVerificationConfigured()) {
-      try {
-        serverEntitlements = await getRevenueCatActiveEntitlements(userId);
-      } catch (error) {
-        console.error("RevenueCat server verification failed:", error);
-      }
+    let verifiedPlan = null;
+    try {
+      verifiedPlan = await refreshSubscriptionFromRevenueCatServer(userId, { force: true });
+    } catch (error) {
+      console.error("RevenueCat server verification failed:", error.message);
     }
-
-    const hasDetailedEntitlements = Array.isArray(serverEntitlements)
-      || hasClientEntitlements;
-    const activeEntitlements = Array.isArray(serverEntitlements)
-      ? normalizeRevenueCatEntitlements(serverEntitlements)
-      : clientEntitlements;
-    const entitlementIds = Array.isArray(req.body?.entitlementIds)
-      ? req.body.entitlementIds
-      : [];
-    const productIds = Array.isArray(req.body?.productIds)
-      ? req.body.productIds
-      : [];
-
-    await persistSubscriptionSnapshot(userId, {
-      activeEntitlements,
-      entitlementIds,
-      productIds,
-      hasDetailedEntitlements,
-      serverVerified: Array.isArray(serverEntitlements),
-    });
 
     await refreshCreditsIfDue(userId);
 
@@ -303,11 +266,11 @@ router.post("/sync-subscription", authenticateUser, async (req, res) => {
     }
 
     const user = rows[0];
-    const baseCredits = PLAN_LIMITS[user.plan] || 10;
+    const baseCredits = getPlanCredits(user.plan);
     const usedCredits = Math.max(baseCredits - user.credits, 0);
 
     return res.json({
-      synced: true,
+      synced: verifiedPlan !== null,
       id: user.id,
       firstName: user.first_name || "",
       lastName: user.last_name || "",

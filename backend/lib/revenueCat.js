@@ -17,6 +17,7 @@ export async function getRevenueCatActiveEntitlements(customerId) {
   const response = await fetch(
     `${REVENUECAT_API_BASE_URL}/projects/${projectId}/customers/${encodedCustomerId}/active_entitlements?limit=100`,
     {
+      signal: AbortSignal.timeout(5000),
       headers: {
         Authorization: `Bearer ${process.env.REVENUECAT_SECRET_API_KEY}`,
         Accept: "application/json",
@@ -24,37 +25,27 @@ export async function getRevenueCatActiveEntitlements(customerId) {
     }
   );
 
-  if (response.status === 404) {
-    return [];
-  }
-
+  // A missing customer or project is different from a verified empty list.
   if (!response.ok) {
-    const responseText = await response.text();
     throw new Error(
-      `RevenueCat active-entitlements request failed (${response.status}): ${responseText.slice(0, 300)}`
+      `RevenueCat active-entitlements request failed (${response.status})`
     );
   }
 
   const payload = await response.json();
-  const now = Date.now();
+  if (!Array.isArray(payload?.items) || payload.next_page) {
+    throw new Error("RevenueCat returned an incomplete entitlement list");
+  }
 
-  return (Array.isArray(payload?.items) ? payload.items : [])
-    .map((item) => {
-      const expirationMs = Number(item?.expires_at);
+  return payload.items.map((item) => {
+    const identifier = String(item?.entitlement_id || "").trim();
+    const expiresAt = item?.expires_at;
+    if (!identifier || (expiresAt !== null && (
+      !Number.isSafeInteger(expiresAt) || expiresAt <= 0 || expiresAt > 8.64e15
+    ))) {
+      throw new Error("RevenueCat returned an invalid entitlement");
+    }
 
-      return {
-        identifier: String(item?.entitlement_id || "").trim(),
-        productIdentifier: "",
-        isActive:
-          !Number.isFinite(expirationMs) ||
-          expirationMs <= 0 ||
-          expirationMs > now,
-        isSandbox: false,
-        expirationDate:
-          Number.isFinite(expirationMs) && expirationMs > 0
-            ? new Date(expirationMs).toISOString()
-            : null,
-      };
-    })
-    .filter((item) => item.identifier && item.isActive);
+    return { identifier, expiresAt };
+  });
 }
